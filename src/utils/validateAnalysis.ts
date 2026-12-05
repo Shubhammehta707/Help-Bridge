@@ -40,14 +40,18 @@ export function normalizePreferredLanguage(value: unknown): SupportedLanguage {
   return "English";
 }
 
+export function deriveRiskLevelFromScore(score: number): RiskLevel {
+  if (score >= 65) return "HIGH";
+  if (score >= 30) return "MEDIUM";
+  return "LOW";
+}
+
 export function normalizeRiskLevel(value: unknown, scoreFallback: number): RiskLevel {
   const upper = typeof value === "string" ? value.trim().toUpperCase() : "";
   if (upper === "LOW" || upper === "MEDIUM" || upper === "HIGH") {
     return upper;
   }
-  if (scoreFallback >= 65) return "HIGH";
-  if (scoreFallback >= 30) return "MEDIUM";
-  return "LOW";
+  return deriveRiskLevelFromScore(scoreFallback);
 }
 
 export function normalizeScamCategory(value: unknown): ScamCategory {
@@ -117,7 +121,8 @@ function sanitizeAbsoluteSafetyClaims(text: string): string {
     .replace(/\b100%\s*(safe|legitimate|genuine|scam|fraud)\b/gi, "indicative")
     .replace(/\bguaranteed\s+safe\b/gi, "no obvious scam indicators detected")
     .replace(/\bconfirmed\s+fraud\b/gi, "strong scam indicators")
-    .replace(/\bdefinitely\s+safe\b/gi, "appears low risk based on current text");
+    .replace(/\bdefinitely\s+safe\b/gi, "appears low risk based on current text")
+    .replace(/\bcompletely\s+safe\b/gi, "no clear warning signs matched");
 }
 
 /**
@@ -147,7 +152,9 @@ export function validateScamAnalysisResponse(
   }
 
   const risk_score = Math.max(0, Math.min(100, Math.round(numericScore)));
-  const risk_level = normalizeRiskLevel(data.risk_level, risk_score);
+  // Always derive risk_level deterministically from risk_score (0-29 LOW, 30-64 MEDIUM, 65-100 HIGH)
+  // so contradictory AI labels never mismatch the displayed numeric risk gauge.
+  const risk_level = deriveRiskLevelFromScore(risk_score);
   const confidence = normalizeRiskLevel(data.confidence, 50);
   const scam_category = normalizeScamCategory(data.scam_category);
 

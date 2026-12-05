@@ -326,9 +326,13 @@ export const VoiceScamAssistant: React.FC<VoiceScamAssistantProps> = ({
       "Recommended Actions:",
       ...result.analysis.recommended_actions.map((s, i) => `${i + 1}. ${s}`),
     ];
-    await navigator.clipboard?.writeText(lines.join("\n"));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard?.writeText(lines.join("\n"));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      onErrorNotify?.("Clipboard access was blocked by the browser.");
+    }
   }
 
   return (
@@ -414,12 +418,13 @@ export const VoiceScamAssistant: React.FC<VoiceScamAssistantProps> = ({
               <p className="text-xs text-slate-400 mt-1">
                 MP3, WAV, M4A, WEBM, OGG, AAC, FLAC · up to 10 MB
               </p>
-              <label
-                htmlFor="voice-audio-upload"
-                className="inline-flex items-center gap-1.5 mt-4 px-4 py-2 rounded-lg border border-[#324561] bg-[#162338] text-xs font-semibold text-slate-100 hover:border-[#f5b83d]/70 cursor-pointer"
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 mt-4 px-4 py-2 min-h-[42px] rounded-lg border border-[#324561] bg-[#162338] text-xs font-semibold text-slate-100 hover:border-[#f5b83d]/70 cursor-pointer"
               >
                 Choose audio file
-              </label>
+              </button>
             </div>
 
             {selectedFile && (

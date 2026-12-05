@@ -9,6 +9,7 @@ import {
   type UrlPhishingIndicator,
 } from "../types/scam.ts";
 import {
+  deriveRiskLevelFromScore,
   findVerbatimInText,
   normalizeRiskLevel,
 } from "./validateAnalysis.ts";
@@ -207,10 +208,18 @@ function levenshtein(a: string, b: string): number {
   return dp[m][n];
 }
 
+export const MAX_ANALYZABLE_URL_LENGTH = 4096;
+
 export function parseSafeUrl(rawInput: string): UrlDomainInfo {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     throw new Error("Please paste a URL to analyze.");
+  }
+
+  if (trimmed.length > MAX_ANALYZABLE_URL_LENGTH) {
+    throw new Error(
+      `URL is too long (${trimmed.length.toLocaleString()} characters). Please keep it under ${MAX_ANALYZABLE_URL_LENGTH.toLocaleString()} characters.`
+    );
   }
 
   if (/\s/.test(trimmed)) {
@@ -219,7 +228,20 @@ export function parseSafeUrl(rawInput: string): UrlDomainInfo {
     );
   }
 
-  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  const explicitNonWebScheme = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+  const hasDoubleSlash = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  if (
+    explicitNonWebScheme &&
+    !hasDoubleSlash &&
+    !["http", "https"].includes(explicitNonWebScheme[1].toLowerCase()) &&
+    !/:\d+(?:\/|$)/.test(trimmed)
+  ) {
+    throw new Error(
+      `Unsupported URL scheme (${explicitNonWebScheme[1].toLowerCase()}:). Only http:// and https:// web URLs are analyzed.`
+    );
+  }
+
+  const hasExplicitScheme = hasDoubleSlash;
   const candidate = hasExplicitScheme ? trimmed : `https://${trimmed}`;
 
   let parsed: URL;
@@ -249,7 +271,40 @@ export function parseSafeUrl(rawInput: string): UrlDomainInfo {
   let tld = "";
 
   if (!isIp) {
+    const authorityPart = trimmed
+      .replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "")
+      .split(/[/?#]/)[0];
+    if (authorityPart.includes("..") || hostname.includes("..")) {
+      throw new Error(
+        "That URL contains consecutive dots in the domain name. Check the formatting and try again."
+      );
+    }
+
     const labels = hostname.split(".").filter(Boolean);
+    const validLabelRegex = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+    const allLabelsValid =
+      labels.length > 0 && labels.every((lbl) => validLabelRegex.test(lbl));
+
+    if (!allLabelsValid) {
+      throw new Error(
+        "That does not appear to be a valid web domain. Check the formatting and try again."
+      );
+    }
+
+    if (hostname !== "localhost") {
+      if (labels.length < 2) {
+        throw new Error(
+          "Please enter a full web URL with a domain extension (for example, https://example.com)."
+        );
+      }
+      const lastLabel = labels[labels.length - 1];
+      if (!/^(?:[a-z]{2,24}|xn--[a-z0-9]{2,59})$/i.test(lastLabel)) {
+        throw new Error(
+          "The domain extension in that URL does not appear valid. Check the formatting and try again."
+        );
+      }
+    }
+
     if (labels.length >= 2) {
       const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
       if (labels.length >= 3 && SECOND_LEVEL_TLDS.has(lastTwo)) {
@@ -312,7 +367,8 @@ function enforceNonAbsoluteUrlLanguage(text: string): string {
     .replace(/\b100%\s*(safe|legitimate|genuine|malicious|phishing)\b/gi, "indicative")
     .replace(/\bguaranteed\s+(safe|legitimate)\b/gi, "no obvious lexical anomalies detected")
     .replace(/\bconfirmed\s+(malicious|phishing|scam)\b/gi, "potential phishing indicators")
-    .replace(/\bhttps\s+proves\b/gi, "HTTPS encrypts traffic, though it never proves");
+    .replace(/\bhttps\s+(proves|means|guarantees)\b/gi, "HTTPS encrypts traffic, though it never proves")
+    .replace(/\bpadlock\s+(proves|means|guarantees)\b/gi, "a padlock encrypts traffic, though it never proves");
 }
 
 export function buildHttpsCaveat(domainInfo: UrlDomainInfo): string {
@@ -540,21 +596,77 @@ export function analyzeUrlLocally(
   }
 
   const lowerPath = domainInfo.path_and_query.toLowerCase();
-  if (
-    /(\.apk|\.exe|\.scr|\.bat|\.msi|\.zip)(\?|$)/.test(lowerPath) ||
-    /(redirect=|next=|url=|return=|token=)/.test(lowerPath) ||
-    rawInput.trim().length > 110
-  ) {
-    score += 15;
+  const trimmedLength = rawInput.trim().length;
+  const hasExecutableDownload = /(\.apk|\.exe|\.scr|\.bat|\.msi|\.zip)(\?|$)/.test(lowerPath);
+  const hasExternalRedirect = /(redirect=|next=|url=|return=|goto=)(https?:|%2f%2f|\/\/)/i.test(lowerPath);
+  const hasRedirectParam = /(redirect=|next=|url=|return=|token=)/.test(lowerPath);
+
+  if (hasExecutableDownload) {
+    score += 32;
     indicators.push({
       category: "Unusual URL patterns",
-      title: /(\.apk|\.exe|\.scr|\.bat|\.msi|\.zip)(\?|$)/.test(lowerPath)
-        ? "Direct executable or archive download path"
-        : "Redirect parameters or unusually long URL path",
+      title: "Direct executable or archive download path",
+      severity: "HIGH",
+      evidence: domainInfo.path_and_query.slice(0, 60) || domainInfo.hostname,
+      explanation:
+        "Links ending in .apk, .exe, .bat, .msi, or .zip from unfamiliar messages can install malware or malicious apps.",
+    });
+  } else if (hasExternalRedirect || hasRedirectParam) {
+    score += hasExternalRedirect ? 24 : 15;
+    indicators.push({
+      category: "Unusual URL patterns",
+      title: hasExternalRedirect
+        ? "Open-redirect parameter pointing to another URL"
+        : "Redirect or token parameter in URL",
       severity: "MEDIUM",
       evidence: domainInfo.path_and_query.slice(0, 60) || domainInfo.hostname,
       explanation:
-        "Unexpected file downloads, redirect parameters, or overly long URLs are often used to mask phishing destinations or sideload malware.",
+        "Redirect parameters can bounce visitors from a familiar-looking site onto an unrelated phishing page.",
+    });
+  }
+
+  if (trimmedLength > 110) {
+    const isExtreme = trimmedLength > 500;
+    score += isExtreme ? 30 : 15;
+    indicators.push({
+      category: "Unusual URL patterns",
+      title: isExtreme
+        ? `Extremely long URL (${trimmedLength.toLocaleString()} characters)`
+        : "Unusually long URL path or query string",
+      severity: "MEDIUM",
+      evidence: domainInfo.path_and_query.slice(0, 60) || domainInfo.hostname,
+      explanation: isExtreme
+        ? "Extremely long URLs can be used to hide deceptive parameters, tracking tokens, or redirect targets past the visible portion of an address bar."
+        : "Overly long URLs are often used to obscure the true destination or bury suspicious parameters.",
+    });
+  }
+
+  const encodedMatches = rawInput.match(/%[0-9a-fA-F]{2}/g) ?? [];
+  const hasSuspiciousChars =
+    /[<>`"'\\]|%00|%3c|%3e/i.test(rawInput) || encodedMatches.length >= 5;
+  if (hasSuspiciousChars) {
+    score += 18;
+    indicators.push({
+      category: "Unusual URL patterns",
+      title: "Suspicious special or heavily encoded characters",
+      severity: "MEDIUM",
+      evidence:
+        rawInput.match(/[<>`"'\\]|%00|%3c|%3e|%[0-9a-fA-F]{2}/i)?.[0] ||
+        domainInfo.path_and_query.slice(0, 40),
+      explanation:
+        "This URL contains unusual special characters or heavy percent-encoding, which attackers sometimes use to obfuscate destinations or inject parameters.",
+    });
+  }
+
+  if (domainInfo.reputation_available && domainInfo.dns_resolves === false) {
+    score += 14;
+    indicators.push({
+      category: "Unusual URL patterns",
+      title: "Domain does not resolve in DNS",
+      severity: "MEDIUM",
+      evidence: domainInfo.hostname,
+      explanation:
+        "Read-only DNS lookup found no active A record for this host. The site may be unreachable, expired, taken down, or mistyped.",
     });
   }
 
@@ -624,10 +736,10 @@ export function analyzeUrlLocally(
     https_caveat: buildHttpsCaveat(domainInfo),
     indicator_notice:
       risk_level === "LOW"
-        ? "No strong lexical indicators found — this is not proof the site is legitimate."
-        : "Potential phishing indicators detected based on URL patterns — verify the domain independently.",
+        ? "Heuristic check: no strong lexical phishing patterns found — this is not verified proof that the site is safe."
+        : "Heuristic warning: potential phishing indicators were found in the URL structure — this is a risk signal, not verified malicious-site confirmation.",
     uncertainty_note:
-      "Lexical URL inspection examines domain structure without visiting the webpage. If external domain reputation data is unavailable, newly registered or compromised legitimate domains cannot be ruled out.",
+      "Heuristic offline URL inspection examines domain structure without visiting the webpage or checking a live malware blocklist. It cannot guarantee a site is safe or confirm malicious intent.",
     phishing_indicators: indicators,
     checks,
     domain_info: domainInfo,
@@ -671,7 +783,8 @@ export function validateUrlAnalysisResponse(
   }
 
   const risk_score = Math.max(0, Math.min(100, Math.round(numericScore)));
-  const risk_level = normalizeRiskLevel(data.risk_level, risk_score);
+  // Keep risk_level strictly synchronized with risk_score thresholds (0-29 LOW, 30-64 MEDIUM, 65-100 HIGH)
+  const risk_level = deriveRiskLevelFromScore(risk_score);
   const confidence = normalizeRiskLevel(data.confidence, 50);
 
   const rawIndicators = Array.isArray(data.phishing_indicators)
@@ -783,8 +896,8 @@ export function validateUrlAnalysisResponse(
     https_caveat: buildHttpsCaveat(domainInfo),
     indicator_notice:
       risk_level === "LOW"
-        ? "No strong lexical phishing indicators detected — this is not proof the site is legitimate."
-        : "Potential phishing indicators detected — we do not visit URLs automatically; verify independently.",
+        ? "Heuristic check: no strong lexical phishing patterns found — this is not verified proof that the site is safe."
+        : "Heuristic warning: potential phishing indicators detected — this is a risk signal, not verified malicious-site confirmation.",
     uncertainty_note:
       typeof data.uncertainty_note === "string" && data.uncertainty_note.trim()
         ? enforceNonAbsoluteUrlLanguage(data.uncertainty_note.trim())

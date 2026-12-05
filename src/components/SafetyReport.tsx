@@ -67,9 +67,13 @@ export const SafetyReport: React.FC<SafetyReportProps> = ({
     }
 
     lines.push("", `Verification Tip: ${result.verification_tip}`);
-    await navigator.clipboard?.writeText(lines.join("\n"));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard?.writeText(lines.join("\n"));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore restricted clipboard permissions
+    }
   }
 
   if (loading) {

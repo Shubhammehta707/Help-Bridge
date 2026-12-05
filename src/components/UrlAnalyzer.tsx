@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -39,6 +39,92 @@ interface UrlAnalyzerProps {
   onErrorNotify?: (message: string) => void;
 }
 
+interface ParsedUrlApiResponse {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  payload: Record<string, unknown> & {
+    error?: string;
+    code?: string;
+    domain_info?: UrlDomainInfo;
+  };
+}
+
+async function parseUrlApiResponse(
+  response: Response
+): Promise<ParsedUrlApiResponse> {
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  const rawText = await response.text();
+  const trimmed = rawText.trim();
+
+  if (!trimmed) {
+    console.error("[HelpBridge URL Analyzer] Empty HTTP response from /api/analyze-url", {
+      status: response.status,
+      contentType,
+    });
+    throw new Error(
+      `URL analysis server returned an empty response (HTTP ${response.status}).`
+    );
+  }
+
+  const looksLikeHtml =
+    contentType.includes("text/html") ||
+    /^<(?:!doctype|html|head|body)\b/i.test(trimmed);
+
+  if (looksLikeHtml) {
+    console.error(
+      "[HelpBridge URL Analyzer] Received HTML instead of JSON from /api/analyze-url",
+      {
+        status: response.status,
+        contentType,
+        bodyPreview: trimmed.slice(0, 200),
+      }
+    );
+    throw new Error(
+      `The API endpoint returned an HTML page instead of JSON (HTTP ${response.status}). This indicates a routing or proxy fallback issue.`
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (parseErr) {
+    console.error(
+      "[HelpBridge URL Analyzer] Failed to parse response text as JSON",
+      {
+        status: response.status,
+        contentType,
+        bodyPreview: trimmed.slice(0, 200),
+        parseError: parseErr instanceof Error ? parseErr.message : String(parseErr),
+      }
+    );
+    throw new Error(
+      `Server returned invalid JSON (HTTP ${response.status}). Check developer console logs for the response preview.`
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    console.error(
+      "[HelpBridge URL Analyzer] Parsed JSON was not an object",
+      { status: response.status, parsedType: typeof parsed }
+    );
+    throw new Error(
+      `Server returned an unexpected JSON structure (HTTP ${response.status}).`
+    );
+  }
+
+  return {
+    ok: response.ok,
+    status: response.status,
+    contentType,
+    payload: parsed as Record<string, unknown> & {
+      error?: string;
+      code?: string;
+      domain_info?: UrlDomainInfo;
+    },
+  };
+}
+
 export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
   easyRead = false,
   initialResult = null,
@@ -49,85 +135,235 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
   const [result, setResult] = useState<UrlAnalysisResult | null>(initialResult);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [serverDomainInfo, setServerDomainInfo] =
-    useState<UrlDomainInfo | null>(null);
+  const [aiFallbackError, setAiFallbackError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const requestIdRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (initialResult) {
       setUrlInput(initialResult.submitted_url);
       setResult(initialResult);
       setError(null);
+      setAiFallbackError(null);
     }
   }, [initialResult]);
 
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
   async function runAiUrlAnalysis(overrideUrl?: string) {
+    if (inFlightRef.current) {
+      return;
+    }
+
     const targetUrl = (overrideUrl ?? urlInput).trim();
-    if (!targetUrl) return;
+    if (!targetUrl) {
+      const msg = "Please paste a website URL to analyze.";
+      setError(msg);
+      setAiFallbackError(null);
+      setResult(null);
+      return;
+    }
+
+    // Validate URL structure first so invalid inputs (e.g. javascript:, spaces, non-domains, >4096 chars)
+    // produce a clean validation error instead of triggering offline fallback scoring.
+    let parsedLocalInfo: UrlDomainInfo;
+    try {
+      parsedLocalInfo = parseSafeUrl(targetUrl);
+    } catch (validationErr) {
+      const validationMsg =
+        validationErr instanceof Error
+          ? validationErr.message
+          : "That does not appear to be a valid web URL.";
+      console.warn("[HelpBridge URL Analyzer] Invalid URL input rejected:", {
+        reason: validationMsg,
+      });
+      setError(validationMsg);
+      setAiFallbackError(null);
+      setResult(null);
+      onErrorNotify?.(validationMsg);
+      return;
+    }
+
+    inFlightRef.current = true;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const currentRequestId = ++requestIdRef.current;
+    let timedOut = false;
 
     setLoading(true);
     setError(null);
-    setServerDomainInfo(null);
+    setAiFallbackError(null);
 
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(
-      () => controller.abort(),
-      CLIENT_TIMEOUT_MS
-    );
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, CLIENT_TIMEOUT_MS);
+
+    let capturedDomainInfo: UrlDomainInfo | null = null;
 
     try {
+      console.info("[HelpBridge URL Analyzer] Starting AI URL inspection:", {
+        hostname: parsedLocalInfo.hostname,
+        scheme: parsedLocalInfo.scheme,
+      });
+
       const response = await fetch("/api/analyze-url", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
         body: JSON.stringify({ url: targetUrl }),
         signal: controller.signal,
       });
 
-      const payload = (await response.json().catch(() => null)) as
-        | (Record<string, unknown> & {
-            error?: string;
-            domain_info?: UrlDomainInfo;
-          })
-        | null;
+      const parsedResponse = await parseUrlApiResponse(response);
+      const { payload } = parsedResponse;
 
-      if (payload?.domain_info) {
-        setServerDomainInfo(payload.domain_info);
+      if (payload.domain_info && typeof payload.domain_info === "object") {
+        capturedDomainInfo = payload.domain_info;
       }
 
-      if (!response.ok || !payload) {
+      if (!parsedResponse.ok) {
+        const serverErrMsg =
+          typeof payload.error === "string" && payload.error.trim()
+            ? payload.error.trim()
+            : `URL AI analysis failed with HTTP ${parsedResponse.status}.`;
+        console.error("[HelpBridge URL Analyzer] Server returned error status:", {
+          status: parsedResponse.status,
+          code: payload.code,
+          error: serverErrMsg,
+        });
+        throw new Error(serverErrMsg);
+      }
+
+      if (typeof payload.error === "string" && payload.error.trim()) {
+        throw new Error(payload.error.trim());
+      }
+
+      if (
+        (payload.ok === false || payload.success === false || payload.status === "error") &&
+        typeof payload.message === "string" &&
+        payload.message.trim()
+      ) {
+        throw new Error(payload.message.trim());
+      }
+
+      const rawPromptFeedback = payload.promptFeedback as
+        | { blockReason?: unknown }
+        | undefined;
+      if (typeof rawPromptFeedback?.blockReason === "string" && rawPromptFeedback.blockReason) {
         throw new Error(
-          payload?.error ||
-            `Server returned status ${response.status}. Please try again.`
+          `AI prompt was blocked (${rawPromptFeedback.blockReason}).`
         );
       }
 
-      if (typeof payload.error === "string" && payload.error) {
-        throw new Error(payload.error);
+      if (Array.isArray(payload.candidates)) {
+        const firstCand = payload.candidates[0] as
+          | { finishReason?: unknown }
+          | undefined;
+        if (payload.candidates.length === 0) {
+          throw new Error("AI response contained no candidate output.");
+        }
+        if (
+          typeof firstCand?.finishReason === "string" &&
+          ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT"].includes(
+            firstCand.finishReason
+          )
+        ) {
+          throw new Error(
+            `AI candidate was blocked (${firstCand.finishReason}).`
+          );
+        }
       }
 
-      const domainInfo = payload.domain_info ?? parseSafeUrl(targetUrl);
+      const domainInfo = capturedDomainInfo ?? parsedLocalInfo;
       const validated = validateUrlAnalysisResponse(
         payload,
         targetUrl,
         domainInfo,
         "gemini"
       );
+
+      if (requestIdRef.current !== currentRequestId) return;
+
+      console.info("[HelpBridge URL Analyzer] Gemini AI URL analysis complete:", {
+        hostname: validated.domain_info.hostname,
+        riskScore: validated.risk_score,
+        riskLevel: validated.risk_level,
+      });
+
       setResult(validated);
+      setAiFallbackError(null);
+      setError(null);
       onAnalysisComplete?.(validated);
     } catch (err) {
-      let messageText = "Unable to complete URL AI analysis.";
-      if (err instanceof DOMException && err.name === "AbortError") {
-        messageText =
-          "URL analysis timed out. Please retry or run the offline URL check below.";
-      } else if (err instanceof Error) {
-        messageText = err.message;
+      if (requestIdRef.current !== currentRequestId) {
+        return;
       }
-      setError(messageText);
-      setResult(null);
-      onErrorNotify?.(messageText);
+
+      // If aborted intentionally by a newer user action (not timeout), stop silently
+      if (
+        err instanceof DOMException &&
+        err.name === "AbortError" &&
+        !timedOut
+      ) {
+        return;
+      }
+
+      let messageText = "Unable to complete URL AI analysis.";
+      if (timedOut || (err instanceof DOMException && err.name === "AbortError")) {
+        messageText =
+          "URL AI analysis timed out while waiting for the server.";
+      } else if (err instanceof TypeError) {
+        messageText =
+          "Network error reaching the URL analysis server. Check your connection and retry.";
+      } else if (err instanceof Error && err.message.trim()) {
+        messageText = err.message.trim();
+      }
+
+      console.warn(
+        "[HelpBridge URL Analyzer] AI URL analysis failed; switching automatically to Offline URL Analyzer.",
+        {
+          hostname: parsedLocalInfo.hostname,
+          reason: messageText,
+        }
+      );
+
+      try {
+        const fallbackResult = analyzeUrlLocally(
+          targetUrl,
+          capturedDomainInfo ?? parsedLocalInfo
+        );
+        setAiFallbackError(messageText);
+        setError(null);
+        setResult(fallbackResult);
+        onAnalysisComplete?.(fallbackResult);
+        onErrorNotify?.(
+          `AI analysis unavailable (${messageText}) — switched automatically to Offline URL Analyzer.`
+        );
+      } catch (offlineErr) {
+        const offlineMsg =
+          offlineErr instanceof Error ? offlineErr.message : messageText;
+        setError(offlineMsg);
+        setAiFallbackError(null);
+        setResult(null);
+        onErrorNotify?.(offlineMsg);
+      }
     } finally {
       window.clearTimeout(timeoutId);
-      setLoading(false);
+      if (requestIdRef.current === currentRequestId) {
+        inFlightRef.current = false;
+        setLoading(false);
+      }
     }
   }
 
@@ -136,7 +372,17 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
     existingDomainInfo?: UrlDomainInfo | null
   ) {
     const targetUrl = (overrideUrl ?? urlInput).trim();
-    if (!targetUrl) return;
+    if (!targetUrl) {
+      setError("Please paste a website URL to analyze.");
+      setAiFallbackError(null);
+      setResult(null);
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    inFlightRef.current = false;
+    requestIdRef.current++;
+    setLoading(false);
 
     try {
       const localResult = analyzeUrlLocally(
@@ -144,6 +390,7 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
         existingDomainInfo ?? undefined
       );
       setError(null);
+      setAiFallbackError(null);
       setResult(localResult);
       onAnalysisComplete?.(localResult);
     } catch (err) {
@@ -152,36 +399,47 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
           ? err.message
           : "That does not look like a valid web URL.";
       setResult(null);
+      setAiFallbackError(null);
       setError(msg);
       onErrorNotify?.(msg);
     }
   }
 
   function loadUrlExample(example: UrlExampleScenario) {
+    if (inFlightRef.current) return;
     setUrlInput(example.url);
     void runAiUrlAnalysis(example.url);
   }
 
   function handleClear() {
+    abortControllerRef.current?.abort();
+    inFlightRef.current = false;
+    requestIdRef.current++;
+    setLoading(false);
     setUrlInput("");
     setResult(null);
     setError(null);
-    setServerDomainInfo(null);
+    setAiFallbackError(null);
   }
 
   async function handleCopyReport() {
     if (!result) return;
     const lines = [
       `HelpBridge URL Analysis (${result.risk_level} RISK · ${result.risk_score}/100)`,
+      `Engine: ${result.source === "gemini" ? "Gemini AI URL Inspection" : "Offline URL Analyzer"}`,
       `Domain: ${result.domain_info.hostname}`,
       `Summary: ${result.summary}`,
       "",
       "Safety Recommendations:",
       ...result.recommended_actions.map((step, i) => `${i + 1}. ${step}`),
     ];
-    await navigator.clipboard?.writeText(lines.join("\n"));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard?.writeText(lines.join("\n"));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      onErrorNotify?.("Clipboard access was blocked by the browser.");
+    }
   }
 
   return (
@@ -234,7 +492,7 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
                 void runAiUrlAnalysis();
               }
             }}
-            maxLength={2048}
+            maxLength={8192}
             placeholder="https://onlinesbi.kyc-verify-portal.top/login"
             className="flex-1 rounded-lg border border-[#2a3a50] bg-[#0b1322] px-3.5 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:border-[#f5b83d] focus:outline-none"
           />
@@ -271,7 +529,7 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
             <button
               type="button"
               onClick={handleClear}
-              disabled={!urlInput && !result && !error}
+              disabled={!urlInput && !result && !error && !aiFallbackError}
               aria-label="Clear URL input"
               className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg border border-[#26364d] bg-[#0e1727] text-xs text-slate-300 hover:text-slate-100 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             >
@@ -291,8 +549,9 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
               <button
                 key={ex.id}
                 type="button"
+                disabled={loading}
                 onClick={() => loadUrlExample(ex)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#26364c] bg-[#152236] text-xs text-slate-200 hover:border-[#f5b83d]/60 hover:text-[#f5b83d] transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#26364c] bg-[#152236] text-xs text-slate-200 hover:border-[#f5b83d]/60 hover:text-[#f5b83d] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
               >
                 <span>{ex.label}</span>
                 <ArrowUpRight className="w-3 h-3" />
@@ -304,7 +563,11 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
 
       {/* Loading State */}
       {loading && (
-        <div className="rounded-xl border border-[#24344b] bg-[#111c2d] p-6 space-y-4 animate-pulse">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-[#24344b] bg-[#111c2d] p-6 space-y-4 animate-pulse"
+        >
           <div className="h-24 rounded-xl bg-[#152236] border border-[#25344a]" />
           <div className="grid sm:grid-cols-2 gap-3">
             <div className="h-24 rounded-lg bg-[#152236] border border-[#25344a]" />
@@ -317,14 +580,17 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
         </div>
       )}
 
-      {/* Error State */}
+      {/* Blocking Error State (Invalid URL or fatal input error) */}
       {error && !loading && (
-        <div className="rounded-xl border border-red-800/70 bg-red-950/30 p-5 space-y-4">
+        <div
+          role="alert"
+          className="rounded-xl border border-red-800/70 bg-red-950/30 p-5 space-y-4"
+        >
           <div className="flex items-start gap-3">
             <ShieldAlert className="w-5 h-5 text-red-300 shrink-0 mt-0.5" />
             <div>
               <h2 className="text-base font-semibold text-red-100">
-                URL AI analysis could not be completed
+                URL could not be analyzed
               </h2>
               <p className="text-sm text-red-200/90 leading-relaxed mt-1">
                 {error}
@@ -339,19 +605,44 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#f5b83d] text-[#111827] text-xs font-semibold hover:bg-[#ffca5b] whitespace-nowrap shrink-0"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Retry AI analysis
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  runOfflineUrlAnalysis(urlInput, serverDomainInfo)
-                }
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#35465d] bg-[#17253a] text-slate-200 text-xs font-medium hover:bg-[#1e304b] whitespace-nowrap shrink-0"
-              >
-                Run offline URL analyzer instead
+                Retry AI Analysis
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Visible AI Error + Automatic Offline Fallback Banner */}
+      {aiFallbackError && result && !loading && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-700/70 bg-amber-950/30 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <AlertTriangle className="w-5 h-5 text-[#f5b83d] shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="text-sm font-semibold text-amber-100">
+                AI analysis is temporarily unavailable. Showing offline security analysis.
+              </div>
+              <p className="text-xs text-amber-200/90 leading-relaxed break-words">
+                Details: {aiFallbackError}
+              </p>
+              <p className="text-[11px] text-amber-200/75">
+                Offline checks inspect URL structure without visiting the page and
+                cannot guarantee a website is safe.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void runAiUrlAnalysis()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#f5b83d] text-[#111827] text-xs font-semibold hover:bg-[#ffca5b] whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry AI Analysis
+            </button>
+          </div>
         </div>
       )}
 
@@ -388,6 +679,9 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
               <h2 className="text-lg font-semibold text-slate-50 mt-1">
                 URL Phishing Risk Report
               </h2>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {result.indicator_notice}
+              </p>
             </div>
 
             <button
@@ -438,8 +732,21 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({
               <h3 className="text-sm font-semibold text-slate-100">
                 Inert URL Breakdown (Non-clickable)
               </h3>
-              <div className="rounded-md border border-[#1f2e43] bg-[#090f1b] px-3 py-2 text-xs font-mono text-slate-200 break-all select-all">
-                {result.submitted_url}
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-slate-400">Submitted URL</div>
+                <div className="rounded-md border border-[#1f2e43] bg-[#090f1b] px-3 py-2 text-xs font-mono text-slate-200 break-all select-all">
+                  {result.submitted_url}
+                </div>
+                {result.domain_info.normalized_url !== result.submitted_url && (
+                  <>
+                    <div className="text-[11px] text-slate-400 pt-1">
+                      Normalized URL
+                    </div>
+                    <div className="rounded-md border border-[#1f2e43] bg-[#090f1b] px-3 py-1.5 text-[11px] font-mono text-slate-300 break-all select-all">
+                      {result.domain_info.normalized_url}
+                    </div>
+                  </>
+                )}
               </div>
               <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
                 <div>

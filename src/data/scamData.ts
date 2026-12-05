@@ -273,7 +273,11 @@ const RULES: HeuristicRule[] = [
     scamCategory: "Banking Fraud",
     severity: "HIGH",
     terms: [
-      "otp",
+      "share otp",
+      "send otp",
+      "submit your aadhaar, pan and otp",
+      "read back",
+      "6 digit otp",
       "one time password",
       "upi pin",
       "pin number",
@@ -286,7 +290,7 @@ const RULES: HeuristicRule[] = [
   },
   {
     id: "money",
-    points: 25,
+    points: 26,
     title: "Urgent payment or transfer demand",
     dimension: "Financial requests",
     scamCategory: "Banking Fraud",
@@ -298,12 +302,17 @@ const RULES: HeuristicRule[] = [
       "upi id",
       "payment immediately",
       "deposit",
+      "minimum deposit",
       "registration fee",
       "processing fee",
       "clearance duty",
+      "redelivery charge",
+      "pay rs",
+      "pay ₹",
       "send ₹",
       "transfer ₹",
       "pay a refundable",
+      "mistakenly sent",
     ],
     why: "The message pushes you to transfer funds, pay an upfront fee, or send money to an unverified recipient.",
   },
@@ -329,7 +338,7 @@ const RULES: HeuristicRule[] = [
   },
   {
     id: "impersonation",
-    points: 16,
+    points: 18,
     title: "Institution or personal identity claim",
     dimension: "Sender impersonation",
     scamCategory: "Impersonation",
@@ -342,16 +351,18 @@ const RULES: HeuristicRule[] = [
       "it's me",
       "fedex",
       "dhl",
+      "india post",
       "aadhaar",
       "pan",
       "kyc has expired",
       "dear customer",
+      "message hr",
     ],
     why: "The sender claims to be a trusted institution or acquaintance. Always verify identity through an independent official contact.",
   },
   {
     id: "urgency",
-    points: 15,
+    points: 18,
     title: "Artificial countdown or time pressure",
     dimension: "Artificial urgency",
     scamCategory: "Other Scam Pattern",
@@ -360,14 +371,17 @@ const RULES: HeuristicRule[] = [
       "immediately",
       "within 30 minutes",
       "within 2 hours",
+      "within 12 hours",
       "urgent",
       "urgently",
       "today only",
+      "today",
       "last chance",
       "expires today",
       "expire tonight",
       "limited vacancies",
       "before slots close",
+      "just received",
     ],
     why: "Short deadlines are engineered to trigger panic so you act before verifying.",
   },
@@ -390,6 +404,8 @@ const RULES: HeuristicRule[] = [
       "don't tell",
       "don't tell anyone",
       "in trouble",
+      "delivery failed",
+      "incomplete address",
     ],
     why: "Using fear of account loss, arrest, or secrecy instructions isolates victims from checking with family or official support.",
   },
@@ -405,32 +421,43 @@ const RULES: HeuristicRule[] = [
       "click here",
       "verify your account",
       "update your kyc",
+      "update address",
       "link below",
       "open this link",
       "redeem",
       "rewards portal",
+      "on telegram",
+      "telegram desk",
     ],
-    why: "Messages directing you to external links to verify details or redeem rewards are common phishing vectors.",
+    why: "Messages directing you to external links or private Telegram chats to verify details or pay fees are common phishing vectors.",
   },
   {
     id: "social_eng",
-    points: 18,
+    points: 22,
     title: "Too-good-to-be-true or social engineering lure",
     dimension: "Social engineering techniques",
     scamCategory: "Fake Job",
     severity: "HIGH",
     terms: [
       "selected for a work from home job",
+      "part time job",
+      "like youtube",
       "earn ₹",
+      "earn rs",
+      "per day",
       "guaranteed returns",
+      "guaranteed profit",
+      "stock market tips",
+      "profit monthly",
       "zero risk",
       "risk free",
       "vip trading group",
       "double your money",
       "restricted items",
       "held at",
+      "reverse it",
     ],
-    why: "Lures offering effortless daily income, guaranteed profits, or alarming parcel holds rely on social engineering to bypass skepticism.",
+    why: "Lures offering effortless daily income, guaranteed profits, fake reversed-payment stories, or alarming parcel holds rely on social engineering.",
   },
 ];
 
@@ -450,8 +477,21 @@ export function analyzeMessageLocally(
   const lower = trimmed.toLowerCase();
   const langInfo = detectLanguagesAndScripts(trimmed);
 
+  // Detect standard bank/portal defensive OTP notices ("do not share this OTP with anyone")
+  const hasDefensiveOtpWarning =
+    /\b(do not|don't|never)\s+share\b[^.!?\n]{0,40}\botp\b/i.test(lower);
+
   const matched = ALL_OFFLINE_RULES.filter((rule) =>
-    rule.terms.some((term) => lower.includes(term.toLowerCase()))
+    rule.terms.some((term) => {
+      if (
+        rule.id === "otp" &&
+        hasDefensiveOtpWarning &&
+        (term === "otp" || term === "one time password")
+      ) {
+        return false;
+      }
+      return lower.includes(term.toLowerCase());
+    })
   );
 
   // Deduplicate by dimension so English + regional rules on the same threat don't double-score
@@ -531,6 +571,36 @@ export function analyzeMessageLocally(
     }
   }
 
+  // Catch generic OTP solicitation when NOT accompanied by a "do not share OTP" bank warning
+  if (
+    !hasDefensiveOtpWarning &&
+    /\botp\b/i.test(lower) &&
+    !byDimension.has("OTP, PIN and password harvesting") &&
+    (byDimension.size > 0 || Boolean(urlMatch))
+  ) {
+    score = Math.min(99, score + 24);
+    const exactOtp = findVerbatimInText(trimmed, "otp") ?? "OTP";
+    if (!seenPhraseSet.has(exactOtp.toLowerCase())) {
+      seenPhraseSet.add(exactOtp.toLowerCase());
+      suspicious_phrases.push({
+        phrase: exactOtp,
+        dimension: "OTP, PIN and password harvesting",
+        severity: "HIGH",
+        reason:
+          "Mentions an OTP alongside urgency or action cues. Never share OTPs with callers or websites from messages.",
+      });
+    }
+    detected_signals.push({
+      dimension: "OTP, PIN and password harvesting",
+      title: "OTP requested alongside suspicious cues",
+      severity: "HIGH",
+      evidence: exactOtp,
+      explanation:
+        "Legitimate services never ask you to send or submit OTPs through message links or callers.",
+    });
+    byDimension.set("OTP, PIN and password harvesting", RULES[0]);
+  }
+
   if (detected_signals.length === 0) {
     score = 8;
   }
@@ -540,22 +610,29 @@ export function analyzeMessageLocally(
 
   let scam_category: ScamCategory = "No Clear Scam Pattern";
   if (
-    lower.includes("arrest") ||
     lower.includes("cbi") ||
+    lower.includes("digital arrest") ||
     lower.includes("do not disconnect") ||
     trimmed.includes("डिजिटल अरेस्ट") ||
     trimmed.includes("सीबीआई") ||
-    trimmed.includes("गिरफ्तार") ||
-    trimmed.includes("अटक") ||
+    trimmed.includes("सिबीआय") ||
+    trimmed.includes("ಗಿರಫ್ತಾರ್") ||
     trimmed.includes("ಬಂಧನ") ||
     trimmed.includes("கைது") ||
     trimmed.includes("అరెస్ట్") ||
     trimmed.includes("അറസ്റ്റ്") ||
     trimmed.includes("গ্রেফতার") ||
     lower.includes("giraftar") ||
-    lower.includes("greftar")
+    lower.includes("greftar") ||
+    (lower.includes("arrested") && byDimension.has("Fake authority claims"))
   ) {
     scam_category = "Digital Arrest";
+  } else if (
+    lower.includes("upi pin") ||
+    trimmed.includes("யுபிஐ பின்") ||
+    trimmed.includes("यूपीआई पिन")
+  ) {
+    scam_category = "Banking Fraud";
   } else if (
     lower.includes("kyc") ||
     trimmed.includes("केवाईसी") ||
@@ -571,9 +648,12 @@ export function analyzeMessageLocally(
     scam_category = "Fake KYC";
   } else if (
     lower.includes("parcel") ||
+    lower.includes("package delivery") ||
+    lower.includes("redelivery") ||
     lower.includes("customs") ||
     lower.includes("fedex") ||
     lower.includes("dhl") ||
+    lower.includes("india post") ||
     trimmed.includes("पार्सल") ||
     trimmed.includes("कस्टम")
   ) {
@@ -581,13 +661,18 @@ export function analyzeMessageLocally(
   } else if (
     lower.includes("trading") ||
     lower.includes("guaranteed returns") ||
+    lower.includes("guaranteed profit") ||
+    lower.includes("stock market tips") ||
+    lower.includes("profit monthly") ||
     lower.includes("double your money") ||
     lower.includes("crypto")
   ) {
     scam_category = "Investment Fraud";
   } else if (
     lower.includes("work from home") ||
+    lower.includes("part time job") ||
     lower.includes("registration fee") ||
+    lower.includes("like youtube") ||
     lower.includes("job")
   ) {
     scam_category = "Fake Job";

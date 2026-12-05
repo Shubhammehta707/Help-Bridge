@@ -70,9 +70,13 @@ export const EmergencyResponseModule: React.FC<
       `- Call 1930 (Government of India's National Cyber Crime Helpline)`,
       `- Report online: https://cybercrime.gov.in/`,
     ];
-    await navigator.clipboard?.writeText(lines.join("\n"));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard?.writeText(lines.join("\n"));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore restricted clipboard permissions
+    }
   }
 
   return (

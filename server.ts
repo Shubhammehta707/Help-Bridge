@@ -14,6 +14,7 @@ import {
   validateScamAnalysisResponse,
 } from "./src/utils/validateAnalysis.ts";
 import {
+  MAX_ANALYZABLE_URL_LENGTH,
   parseSafeUrl,
   validateUrlAnalysisResponse,
 } from "./src/utils/urlAnalyzer.ts";
@@ -277,7 +278,12 @@ function getErrorStatusAndMessage(err: unknown): {
     };
   }
 
-  if (lower.includes("invalid") && lower.includes("response")) {
+  if (
+    (lower.includes("invalid") && lower.includes("response")) ||
+    lower.includes("invalid ai json") ||
+    lower.includes("not a valid json object") ||
+    lower.includes("invalid risk_score")
+  ) {
     return {
       status: 502,
       code: "INVALID_AI_OUTPUT",
@@ -294,6 +300,98 @@ function getErrorStatusAndMessage(err: unknown): {
       "Could not complete AI analysis right now. Retry or run the offline detection engine.",
     retryable: true,
   };
+}
+
+interface GeminiResponseDiagnostics {
+  text: string;
+  blockReason?: string;
+  finishReason?: string;
+  candidatesCount: number;
+}
+
+function extractGeminiResponseTextAndDiagnostics(
+  response: unknown
+): GeminiResponseDiagnostics {
+  if (!response || typeof response !== "object") {
+    return { text: "", candidatesCount: 0 };
+  }
+
+  const resp = response as {
+    text?: string;
+    promptFeedback?: { blockReason?: unknown };
+    candidates?: Array<{
+      finishReason?: unknown;
+      content?: {
+        parts?: Array<{ text?: unknown; thought?: unknown }>;
+      };
+    }>;
+  };
+
+  const blockReason =
+    typeof resp.promptFeedback?.blockReason === "string"
+      ? resp.promptFeedback.blockReason
+      : undefined;
+
+  const candidates = Array.isArray(resp.candidates) ? resp.candidates : [];
+  const firstCandidate = candidates[0];
+  const finishReason =
+    typeof firstCandidate?.finishReason === "string"
+      ? firstCandidate.finishReason
+      : undefined;
+
+  let text = typeof resp.text === "string" ? resp.text.trim() : "";
+
+  if (!text && Array.isArray(firstCandidate?.content?.parts)) {
+    text = firstCandidate.content.parts
+      .filter((part) => part && !part.thought && typeof part.text === "string")
+      .map((part) => part.text as string)
+      .join("")
+      .trim();
+  }
+
+  return {
+    text,
+    blockReason,
+    finishReason,
+    candidatesCount: candidates.length,
+  };
+}
+
+export function extractJsonFromAiText(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error("Invalid AI JSON response: empty text body.");
+  }
+
+  // 1. Direct JSON parse
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Continue to code-fence / brace extraction
+  }
+
+  // 2. Strip ```json ... ``` or ``` ... ``` fences
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch?.[1]) {
+    try {
+      return JSON.parse(fenceMatch[1].trim());
+    } catch {
+      // Continue to brace extraction
+    }
+  }
+
+  // 3. Extract outermost JSON object
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    } catch {
+      // Fall through to error
+    }
+  }
+
+  throw new Error("Invalid AI JSON response: could not parse JSON structure.");
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -560,7 +658,11 @@ async function generateUrlAnalysisWithRetry(
   let lastError: unknown;
 
   const contextPayload = JSON.stringify({
-    submitted_url: submittedUrl,
+    submitted_url:
+      submittedUrl.length > 1500
+        ? `${submittedUrl.slice(0, 1500)}... [truncated; full length ${submittedUrl.length} chars]`
+        : submittedUrl,
+    url_length_chars: submittedUrl.length,
     parsed_structure: {
       scheme: domainInfo.scheme,
       scheme_assumed: domainInfo.scheme_assumed,
@@ -569,7 +671,7 @@ async function generateUrlAnalysisWithRetry(
       registered_domain: domainInfo.registered_domain,
       tld: domainInfo.tld,
       port: domainInfo.port,
-      path_and_query: domainInfo.path_and_query,
+      path_and_query: domainInfo.path_and_query.slice(0, 800),
       is_ip_address: domainInfo.is_ip_address,
       is_shortener: domainInfo.is_shortener,
       has_punycode: domainInfo.has_punycode,
@@ -742,8 +844,9 @@ async function startServer() {
 
         let parsed: unknown;
         try {
-          parsed = JSON.parse(rawJson);
-        } catch {
+          parsed = extractJsonFromAiText(rawJson);
+        } catch (parseErr) {
+          console.error("[HelpBridge Voice] JSON parse error:", parseErr);
           return res.status(502).json({
             error: "AI transcript analysis returned invalid JSON.",
             code: "INVALID_AI_OUTPUT",
@@ -852,8 +955,9 @@ async function startServer() {
 
       let parsed: unknown;
       try {
-        parsed = JSON.parse(rawJson);
-      } catch {
+        parsed = extractJsonFromAiText(rawJson);
+      } catch (parseErr) {
+        console.error("[HelpBridge Message] JSON parse error:", parseErr);
         return res.status(502).json({
           error: "AI response was not valid JSON and failed validation.",
           code: "INVALID_AI_OUTPUT",
@@ -885,6 +989,7 @@ async function startServer() {
     const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
 
     if (!rawUrl) {
+      console.warn("[HelpBridge URL] Rejected empty URL submission.");
       return res.status(400).json({
         error: "Please paste a website URL to analyze.",
         code: "EMPTY_URL",
@@ -892,9 +997,12 @@ async function startServer() {
       });
     }
 
-    if (rawUrl.length > 2048) {
+    if (rawUrl.length > MAX_ANALYZABLE_URL_LENGTH) {
+      console.warn(
+        `[HelpBridge URL] Rejected URL exceeding ${MAX_ANALYZABLE_URL_LENGTH} characters.`
+      );
       return res.status(400).json({
-        error: "URL is too long. Please keep it under 2,048 characters.",
+        error: `URL is too long (${rawUrl.length.toLocaleString()} characters). Please keep it under ${MAX_ANALYZABLE_URL_LENGTH.toLocaleString()} characters.`,
         code: "URL_TOO_LONG",
         retryable: false,
       });
@@ -904,23 +1012,41 @@ async function startServer() {
     try {
       parsedInfo = parseSafeUrl(rawUrl);
     } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "That does not appear to be a valid web URL.";
+      console.warn("[HelpBridge URL] Invalid URL syntax:", msg);
       return res.status(400).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : "That does not appear to be a valid web URL.",
+        error: msg,
         code: "INVALID_URL",
         retryable: false,
       });
     }
 
+    console.info("[HelpBridge URL] Inspecting URL structure:", {
+      hostname: parsedInfo.hostname,
+      scheme: parsedInfo.scheme,
+      isIp: parsedInfo.is_ip_address,
+      isShortener: parsedInfo.is_shortener,
+    });
+
     const enrichedInfo = await enrichDomainInfoSafely(parsedInfo);
+    console.info("[HelpBridge URL] Domain metadata result:", {
+      hostname: enrichedInfo.hostname,
+      reputationAvailable: enrichedInfo.reputation_available,
+      dnsResolves: enrichedInfo.dns_resolves,
+      source: enrichedInfo.reputation_source,
+    });
 
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
+      console.warn(
+        "[HelpBridge URL] GEMINI_API_KEY is missing; returning 503 with domain_info so client can auto-switch to Offline URL Analyzer."
+      );
       return res.status(503).json({
         error:
-          "Gemini AI is not configured on this server (missing GEMINI_API_KEY). Add it in Settings > Secrets or run the offline URL analyzer below.",
+          "Gemini AI is not configured on this server (missing GEMINI_API_KEY). Add it in Settings > Secrets, or use the automatic Offline URL Analyzer.",
         code: "MISSING_API_KEY",
         retryable: false,
         domain_info: enrichedInfo,
@@ -942,11 +1068,31 @@ async function startServer() {
         rawUrl,
         enrichedInfo
       );
-      const rawJson = (response.text ?? "").trim();
+      const diagnostics = extractGeminiResponseTextAndDiagnostics(response);
+      const rawJson = diagnostics.text;
+
+      if (diagnostics.blockReason) {
+        console.error("[HelpBridge URL] Gemini blocked prompt:", {
+          hostname: enrichedInfo.hostname,
+          blockReason: diagnostics.blockReason,
+        });
+        return res.status(502).json({
+          error: `Gemini could not inspect this URL (${diagnostics.blockReason}). Showing offline security analysis instead.`,
+          code: "AI_BLOCKED_RESPONSE",
+          retryable: true,
+          domain_info: enrichedInfo,
+        });
+      }
+
       if (!rawJson) {
+        console.error("[HelpBridge URL] Gemini returned empty text.", {
+          hostname: enrichedInfo.hostname,
+          candidatesCount: diagnostics.candidatesCount,
+          finishReason: diagnostics.finishReason,
+        });
         return res.status(502).json({
           error:
-            "Gemini returned an empty URL analysis. Retry or run the offline URL analyzer.",
+            "Gemini returned an empty URL analysis. Retry or inspect with the Offline URL Analyzer.",
           code: "EMPTY_AI_RESPONSE",
           retryable: true,
           domain_info: enrichedInfo,
@@ -955,27 +1101,67 @@ async function startServer() {
 
       let parsed: unknown;
       try {
-        parsed = JSON.parse(rawJson);
-      } catch {
+        parsed = extractJsonFromAiText(rawJson);
+      } catch (parseErr) {
+        console.error("[HelpBridge URL] Failed to parse Gemini output as JSON.", {
+          hostname: enrichedInfo.hostname,
+          finishReason: diagnostics.finishReason,
+          rawLength: rawJson.length,
+          rawPreview: rawJson.slice(0, 240),
+          error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+        });
         return res.status(502).json({
-          error: "AI URL analysis returned invalid JSON and failed validation.",
+          error:
+            "AI URL analysis returned malformed JSON and failed validation.",
           code: "INVALID_AI_OUTPUT",
           retryable: true,
           domain_info: enrichedInfo,
         });
       }
 
-      const validated = validateUrlAnalysisResponse(
-        parsed,
-        rawUrl,
-        enrichedInfo,
-        "gemini"
-      );
+      let validated;
+      try {
+        validated = validateUrlAnalysisResponse(
+          parsed,
+          rawUrl,
+          enrichedInfo,
+          "gemini"
+        );
+      } catch (validationErr) {
+        console.error(
+          "[HelpBridge URL] Gemini JSON failed schema validation:",
+          {
+            hostname: enrichedInfo.hostname,
+            error:
+              validationErr instanceof Error
+                ? validationErr.message
+                : String(validationErr),
+          }
+        );
+        return res.status(502).json({
+          error:
+            "AI URL analysis returned an incomplete structure and failed validation.",
+          code: "INVALID_AI_OUTPUT",
+          retryable: true,
+          domain_info: enrichedInfo,
+        });
+      }
+
+      console.info("[HelpBridge URL] Gemini URL analysis succeeded:", {
+        hostname: enrichedInfo.hostname,
+        riskScore: validated.risk_score,
+        riskLevel: validated.risk_level,
+      });
 
       return res.json(validated);
     } catch (err) {
       const info = getErrorStatusAndMessage(err);
-      console.error("[HelpBridge] URL Gemini analysis error:", err);
+      console.error("[HelpBridge URL] Gemini URL analysis failed:", {
+        hostname: enrichedInfo.hostname,
+        status: info.status,
+        code: info.code,
+        error: err instanceof Error ? err.message : String(err),
+      });
       return res.status(info.status).json({
         error: info.message,
         code: info.code,
@@ -984,6 +1170,53 @@ async function startServer() {
       });
     }
   });
+
+  // Never let unmatched /api/* requests fall through to Vite / index.html (which would return HTTP 200 HTML)
+  app.use("/api", (req: Request, res: Response) => {
+    console.warn(
+      `[HelpBridge API] Unmatched API request: ${req.method} ${req.originalUrl}`
+    );
+    return res.status(404).json({
+      error: `API endpoint not found for ${req.method} ${req.originalUrl}.`,
+      code: "API_ROUTE_NOT_FOUND",
+      retryable: false,
+    });
+  });
+
+  // Return clean JSON errors on malformed JSON or oversized payloads (no HTML stack traces)
+  app.use(
+    (
+      err: unknown,
+      req: Request,
+      res: Response,
+      next: express.NextFunction
+    ) => {
+      if (!err || !req.path.startsWith("/api/")) {
+        return next(err);
+      }
+      const errObj = err as { type?: string; status?: number };
+      if (errObj.type === "entity.parse.failed" || err instanceof SyntaxError) {
+        return res.status(400).json({
+          error: "Invalid JSON request body.",
+          code: "INVALID_JSON",
+          retryable: false,
+        });
+      }
+      if (errObj.type === "entity.too.large" || errObj.status === 413) {
+        return res.status(413).json({
+          error: "Request payload exceeds the maximum allowed size.",
+          code: "PAYLOAD_TOO_LARGE",
+          retryable: false,
+        });
+      }
+      console.error("[HelpBridge] Unhandled API error:", err);
+      return res.status(500).json({
+        error: "An unexpected server error occurred.",
+        code: "INTERNAL_ERROR",
+        retryable: true,
+      });
+    }
+  );
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({

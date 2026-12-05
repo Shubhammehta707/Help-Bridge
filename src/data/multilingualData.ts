@@ -263,6 +263,7 @@ const HINDI_DISTINCT_MARKERS = [
 
 const HINDI_ROMANIZED_MARKERS = [
   "aapka",
+  "aapke",
   "khata",
   "band",
   "turant",
@@ -286,13 +287,16 @@ const HINDI_ROMANIZED_MARKERS = [
 
 const KANNADA_ROMANIZED_MARKERS = [
   "nimma",
-  "khate",
   "takshena",
   "hana",
   "kaluhisi",
-  "madiri",
+  "maadi",
+  "aagide",
+  "aagutte",
   "bandh",
   "beda",
+  "matthu",
+  "illandre",
 ];
 
 const TAMIL_ROMANIZED_MARKERS = [
@@ -310,16 +314,16 @@ const TELUGU_ROMANIZED_MARKERS = [
   "dabbu",
   "ventane",
   "pampandi",
-  "khata",
   "aagipotundi",
+  "pampinchandi",
 ];
 
 const MALAYALAM_ROMANIZED_MARKERS = [
   "ningalude",
-  "panam",
   "udan",
   "ayakkuka",
   "koodathe",
+  "parayaru",
 ];
 
 const BENGALI_ROMANIZED_MARKERS = [
@@ -334,18 +338,28 @@ const BENGALI_ROMANIZED_MARKERS = [
 
 const MARATHI_ROMANIZED_MARKERS = [
   "tumche",
-  "khate",
   "lagech",
   "paise pathva",
   "atak",
   "band hoil",
+  "pathva",
 ];
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasWholeWordMarker(lowerText: string, marker: string): boolean {
+  const pattern = new RegExp(`\\b${escapeRegex(marker.toLowerCase())}\\b`, "i");
+  return pattern.test(lowerText);
+}
 
 export function detectLanguagesAndScripts(text: string): LanguageDetectionSummary {
   const detected: string[] = [];
   const lower = text.toLowerCase();
 
-  const hasDevanagari = /[\u0900-\u097F]/.test(text);
+  // Exclude shared Indic punctuation U+0964 (।) and U+0965 (॥) used by Bengali/Odia too
+  const hasDevanagari = /[\u0901-\u0963\u0966-\u097F]/.test(text);
   const hasBengali = /[\u0980-\u09FF]/.test(text);
   const hasTamil = /[\u0B80-\u0BFF]/.test(text);
   const hasTelugu = /[\u0C00-\u0C7F]/.test(text);
@@ -372,18 +386,32 @@ export function detectLanguagesAndScripts(text: string): LanguageDetectionSummar
   if (hasMalayalam) detected.push("Malayalam");
   if (hasBengali) detected.push("Bengali");
 
-  // Check romanized regional words when Latin characters appear
+  // Check romanized regional words with whole-word boundaries when Latin characters appear
   const latinWords = (lower.match(/[a-z]{2,}/g) || []).filter(
     (w) => !["http", "https", "www", "otp", "kyc", "upi", "cbi", "pan"].includes(w)
   );
 
-  const hasRomanHindi = HINDI_ROMANIZED_MARKERS.some((m) => lower.includes(m));
-  const hasRomanKannada = KANNADA_ROMANIZED_MARKERS.some((m) => lower.includes(m));
-  const hasRomanTamil = TAMIL_ROMANIZED_MARKERS.some((m) => lower.includes(m));
-  const hasRomanTelugu = TELUGU_ROMANIZED_MARKERS.some((m) => lower.includes(m));
-  const hasRomanMalayalam = MALAYALAM_ROMANIZED_MARKERS.some((m) => lower.includes(m));
-  const hasRomanBengali = BENGALI_ROMANIZED_MARKERS.some((m) => lower.includes(m));
-  const hasRomanMarathi = MARATHI_ROMANIZED_MARKERS.some((m) => lower.includes(m));
+  const hasRomanHindi = HINDI_ROMANIZED_MARKERS.some((m) =>
+    hasWholeWordMarker(lower, m)
+  );
+  const hasRomanKannada = KANNADA_ROMANIZED_MARKERS.some((m) =>
+    hasWholeWordMarker(lower, m)
+  );
+  const hasRomanTamil = TAMIL_ROMANIZED_MARKERS.some((m) =>
+    hasWholeWordMarker(lower, m)
+  );
+  const hasRomanTelugu = TELUGU_ROMANIZED_MARKERS.some((m) =>
+    hasWholeWordMarker(lower, m)
+  );
+  const hasRomanMalayalam = MALAYALAM_ROMANIZED_MARKERS.some((m) =>
+    hasWholeWordMarker(lower, m)
+  );
+  const hasRomanBengali = BENGALI_ROMANIZED_MARKERS.some((m) =>
+    hasWholeWordMarker(lower, m)
+  );
+  const hasRomanMarathi = MARATHI_ROMANIZED_MARKERS.some((m) =>
+    hasWholeWordMarker(lower, m)
+  );
 
   if (hasRomanHindi && !detected.includes("Hindi")) detected.push("Hindi");
   if (hasRomanKannada && !detected.includes("Kannada")) detected.push("Kannada");
@@ -393,7 +421,7 @@ export function detectLanguagesAndScripts(text: string): LanguageDetectionSummar
   if (hasRomanBengali && !detected.includes("Bengali")) detected.push("Bengali");
   if (hasRomanMarathi && !detected.includes("Marathi")) detected.push("Marathi");
 
-  const englishStopwords = /\b(the|your|will|within|click|link|send|urgent|account|bank|blocked|pay|verify|please|call|now|today|this|from|with|immediately)\b/i;
+  const englishStopwords = /\b(the|your|will|within|click|link|send|urgent|account|bank|blocked|pay|verify|please|call|now|today|this|from|with|immediately|share|block)\b/i;
   if (englishStopwords.test(text) || (detected.length === 0 && latinWords.length > 0)) {
     detected.push("English");
   }

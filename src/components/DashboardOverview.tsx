@@ -361,9 +361,20 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                           strokeDasharray={`${seg.arcLength} ${ringCircumference}`}
                           strokeDashoffset={seg.dashOffset}
                           opacity={dimmed ? 0.35 : 1}
-                          className="cursor-pointer transition-all duration-150"
+                          tabIndex={0}
+                          role="button"
+                          aria-label={`${seg.label}: ${seg.count} scans (${seg.percentage}%). Press Enter to view in history.`}
+                          className="cursor-pointer transition-all duration-150 focus:outline-none"
                           onMouseEnter={() => setHoveredRisk(seg.level)}
                           onMouseLeave={() => setHoveredRisk(null)}
+                          onFocus={() => setHoveredRisk(seg.level)}
+                          onBlur={() => setHoveredRisk(null)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              onOpenHistoryFiltered(seg.level);
+                            }
+                          }}
                           onClick={() => onOpenHistoryFiltered(seg.level)}
                         />
                       );
@@ -627,8 +638,19 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                 return (
                   <g
                     key={pt.id}
-                    className="cursor-pointer"
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`Scan #${pt.index}: ${pt.title}, ${pt.score} out of 100 (${pt.riskLevel}). Press Enter to inspect.`}
+                    className="cursor-pointer focus:outline-none"
                     onMouseEnter={() => setHoveredTrendId(pt.id)}
+                    onFocus={() => setHoveredTrendId(pt.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        const rec = records.find((r) => r.id === pt.id);
+                        if (rec) onInspectRecord(rec);
+                      }
+                    }}
                     onClick={() => {
                       const rec = records.find((r) => r.id === pt.id);
                       if (rec) onInspectRecord(rec);

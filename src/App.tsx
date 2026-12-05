@@ -194,10 +194,14 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   // Reopened results for URL & Voice tabs when opened from History / Overview
-  const [reopenedUrlResult, setReopenedUrlResult] =
-    useState<UrlAnalysisResult | null>(null);
-  const [reopenedVoiceResult, setReopenedVoiceResult] =
-    useState<VoiceAnalysisResult | null>(null);
+  const [reopenedUrl, setReopenedUrl] = useState<{
+    result: UrlAnalysisResult;
+    token: number;
+  } | null>(null);
+  const [reopenedVoice, setReopenedVoice] = useState<{
+    result: VoiceAnalysisResult;
+    token: number;
+  } | null>(null);
 
   // Awareness & History filters
   const [librarySection, setLibrarySection] = useState<"examples" | "taxonomy">(
@@ -268,6 +272,17 @@ export function App() {
     const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [mobileMenuOpen]);
 
   function pushNotification(text: string, kind: "error" | "info" = "info") {
     setToast({ id: Date.now(), kind, text });
@@ -437,12 +452,12 @@ export function App() {
       return;
     }
     if (record.kind === "url" && record.url_result) {
-      setReopenedUrlResult(record.url_result);
+      setReopenedUrl({ result: record.url_result, token: Date.now() });
       navigateTo("url");
       return;
     }
     if (record.kind === "voice" && record.voice_result) {
-      setReopenedVoiceResult(record.voice_result);
+      setReopenedVoice({ result: record.voice_result, token: Date.now() });
       navigateTo("voice");
     }
   }
@@ -1038,8 +1053,9 @@ export function App() {
           {/* 3. URL ANALYZER */}
           {activeSection === "url" && (
             <UrlAnalyzer
+              key={reopenedUrl?.token ?? "url-default"}
               easyRead={easyRead}
-              initialResult={reopenedUrlResult}
+              initialResult={reopenedUrl?.result ?? null}
               onAnalysisComplete={(urlRes) =>
                 recordUnifiedScan(createUrlScanRecord(urlRes))
               }
@@ -1050,9 +1066,10 @@ export function App() {
           {/* 4. VOICE SCAM ASSISTANT */}
           {activeSection === "voice" && (
             <VoiceScamAssistant
+              key={reopenedVoice?.token ?? "voice-default"}
               preferredLanguage={preferredLanguage}
               easyRead={easyRead}
-              initialResult={reopenedVoiceResult}
+              initialResult={reopenedVoice?.result ?? null}
               onAnalysisComplete={(voiceRes) =>
                 recordUnifiedScan(createVoiceScanRecord(voiceRes))
               }
