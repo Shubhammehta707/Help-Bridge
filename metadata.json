@@ -1,0 +1,8 @@
+{
+  "name": "ScamShield AI",
+  "description": "AI-powered fraud prevention platform that analyzes suspicious SMS, WhatsApp, and email messages with explainable risk scoring and immediate safety guidance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
