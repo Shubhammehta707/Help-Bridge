@@ -66,6 +66,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = "0.0.0.0";
 const MAX_MESSAGE_LENGTH = 4000;
 const AI_TIMEOUT_MS = 18000;
+const URL_ANALYSIS_TIMEOUT_MS = 16000;
 const VALID_CHANNELS: MessageChannel[] = ["WhatsApp", "SMS", "Email", "Other"];
 
 const SYSTEM_INSTRUCTION = `You are HelpBridge, an expert cybersecurity fraud analyst protecting everyday users—including elderly people, students, and first-time smartphone users—from scams.
@@ -725,6 +726,7 @@ async function generateUrlAnalysisWithRetry(
   domainInfo: UrlDomainInfo
 ) {
   const maxAttempts = 2;
+  const deadline = Date.now() + URL_ANALYSIS_TIMEOUT_MS;
   let lastError: unknown;
 
   const contextPayload = JSON.stringify({
@@ -753,40 +755,63 @@ async function generateUrlAnalysisWithRetry(
           registration_date: domainInfo.registration_date ?? "Unknown",
           dns_resolves: domainInfo.dns_resolves,
         }
-      : "External domain reputation services unavailable.",
+      : "Domain registration and DNS metadata are not included in this AI request; do not infer them.",
   });
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await withTimeout(
-        ai.models.generateContent({
-          model: GEMINI_MODEL,
-          contents: `Inspect this untrusted URL using only the parsed structural facts and metadata below (do not invent evidence):\n${contextPayload}`,
-          config: {
-            systemInstruction: URL_SYSTEM_INSTRUCTION,
-            responseMimeType: "application/json",
-            responseSchema: URL_ANALYSIS_SCHEMA,
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW,
-            },
-          },
-        }),
-        AI_TIMEOUT_MS
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(
+        `URL AI analysis timed out after ${URL_ANALYSIS_TIMEOUT_MS}ms.`
       );
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), remainingMs);
+    try {
+      return await ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: `Inspect this untrusted URL using only the parsed structural facts and metadata below (do not invent evidence):\n${contextPayload}`,
+        config: {
+          systemInstruction: URL_SYSTEM_INSTRUCTION,
+          responseMimeType: "application/json",
+          responseSchema: URL_ANALYSIS_SCHEMA,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
+          abortSignal: controller.signal,
+          httpOptions: {
+            timeout: remainingMs,
+            retryOptions: { attempts: 1 },
+          },
+        },
+      });
     } catch (err) {
       lastError = err;
+      if (controller.signal.aborted) {
+        throw new Error(
+          `URL AI analysis timed out after ${URL_ANALYSIS_TIMEOUT_MS}ms.`
+        );
+      }
+
       const info = getErrorStatusAndMessage(err);
       if (!info.retryable || attempt === maxAttempts) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+      const retryDelay = 450 * attempt;
+      if (Date.now() + retryDelay >= deadline) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelay));
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
   throw lastError;
 }
 
-async function startServer() {
+export async function createApp(options: { serveFrontend?: boolean } = {}) {
   const app = express();
 
   app.post(
@@ -1102,15 +1127,11 @@ async function startServer() {
       isShortener: parsedInfo.is_shortener,
     });
 
-    const enrichedInfo = await enrichDomainInfoSafely(parsedInfo);
-    console.info("[HelpBridge URL] Domain metadata result:", {
-      hostname: enrichedInfo.hostname,
-      reputationAvailable: enrichedInfo.reputation_available,
-      dnsResolves: enrichedInfo.dns_resolves,
-      source: enrichedInfo.reputation_source,
-    });
+    let enrichedInfo = parsedInfo;
+    const domainInfoPromise = enrichDomainInfoSafely(parsedInfo);
 
     if (!GEMINI_API_KEY) {
+      enrichedInfo = await domainInfoPromise;
       console.warn(
         "[HelpBridge URL] GEMINI_API_KEY is missing; returning 503 with domain_info so client can auto-switch to Offline URL Analyzer."
       );
@@ -1124,6 +1145,7 @@ async function startServer() {
     }
 
     if (!geminiClient) {
+      enrichedInfo = await domainInfoPromise;
       console.error(
         "[HelpBridge URL] Gemini client initialization failed; API key value omitted."
       );
@@ -1137,11 +1159,18 @@ async function startServer() {
     const ai = geminiClient;
 
     try {
-      const response = await generateUrlAnalysisWithRetry(
-        ai,
-        rawUrl,
-        enrichedInfo
-      );
+      const [response, domainInfo] = await Promise.all([
+        generateUrlAnalysisWithRetry(ai, rawUrl, parsedInfo),
+        domainInfoPromise,
+      ]);
+      enrichedInfo = domainInfo;
+      console.info("[HelpBridge URL] Domain metadata result:", {
+        hostname: enrichedInfo.hostname,
+        reputationAvailable: enrichedInfo.reputation_available,
+        dnsResolves: enrichedInfo.dns_resolves,
+        source: enrichedInfo.reputation_source,
+      });
+
       const diagnostics = extractGeminiResponseTextAndDiagnostics(response);
       const rawJson = diagnostics.text;
 
@@ -1260,6 +1289,7 @@ async function startServer() {
 
       return res.json(validated);
     } catch (err) {
+      enrichedInfo = await domainInfoPromise;
       const info = getErrorStatusAndMessage(err);
       console.error("[HelpBridge URL] Gemini URL analysis failed:", {
         hostname: enrichedInfo.hostname,
@@ -1323,27 +1353,39 @@ async function startServer() {
     }
   );
 
-  if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      root: APP_ROOT,
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.join(APP_ROOT, "dist");
-    app.use(express.static(distDir));
-    app.use((_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, "index.html"));
-    });
+  if (options.serveFrontend) {
+    if (process.env.NODE_ENV !== "production") {
+      const vite = await createViteServer({
+        root: APP_ROOT,
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.join(APP_ROOT, "dist");
+      app.use(express.static(distDir));
+      app.use((_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, "index.html"));
+      });
+    }
   }
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createApp({ serveFrontend: true });
   app.listen(PORT, HOST, () => {
     console.log(`HelpBridge server listening on http://${HOST}:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error("Failed to start HelpBridge server:", err);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  startServer().catch((err) => {
+    console.error("Failed to start HelpBridge server:", err);
+    process.exit(1);
+  });
+}

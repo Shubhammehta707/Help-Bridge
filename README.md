@@ -46,7 +46,19 @@ env:
 
 For a deployed Node.js service, configure `GEMINI_API_KEY` in the service's server-side environment settings and restart or redeploy. The server listens on the platform-provided `PORT`, falling back to `3000`.
 
-The earlier deployment note mentioned Vercel, but this repository has no Vercel configuration or serverless API adapter. Setting a Vercel environment variable alone does not run this Express server. A Vercel deployment needs a Vercel-supported backend/function setup before `/api/*` can reach this server; otherwise deploy the existing Express app to a Node.js host.
+## Deploying to Vercel
+
+The frontend is a Vite static build, and `api/[...path].ts` adapts the existing Express API routes to a Vercel Node.js Function. `vercel.json` sends client-side routes to `index.html`; API paths are handled by the function.
+
+In the Vercel project settings, use:
+
+- **Framework Preset:** Vite
+- **Root Directory:** the project root
+- **Build Command:** `npm run build`
+- **Output Directory:** `dist`
+- **Install Command:** `npm install`
+
+Add `GEMINI_API_KEY` under **Settings → Environment Variables** for each environment where AI analysis should run (Production and Preview as needed), then redeploy. Keep it server-side; do not prefix it with `VITE_`. Local `.env` and `.env.local` files are ignored by Git. The offline URL analyzer remains available if the deployment has no key or Gemini is unavailable.
 
 ## Production
 
