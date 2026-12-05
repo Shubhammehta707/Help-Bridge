@@ -1,11 +1,22 @@
 # HelpBridge
 
-HelpBridge provides message, URL, and voice scam analysis. Gemini requests are made by the server; the API key is never needed in frontend code. URL analysis falls back to structural offline checks if Gemini is unavailable. Neither AI nor offline results confirm that a site is malicious or safe.
+HelpBridge helps users identify possible scams across messages, URLs, and voice recordings.
+
+## Features
+
+- Analyze SMS, WhatsApp, email, and other message text with multilingual guidance.
+- Explainable risk scores, suspicious indicators, and practical safety steps.
+- Inspect URLs for lookalike domains, suspicious subdomains, shorteners, IP hosts, and HTTP/HTTPS use without opening the submitted site.
+- Analyze voice recordings and transcripts.
+- Use an offline heuristic analyzer when Gemini is unavailable.
+- Review and export browser-local scan history.
+
+Automated results are indicators, not verified malicious-site detection or guarantees of safety.
 
 ## Requirements
 
 - Node.js 18 or newer
-- A Gemini API key for AI-powered analysis (offline URL analysis works without one)
+- A Gemini API key for AI-powered analysis (offline analysis remains available without one)
 
 ## Local development
 
@@ -14,48 +25,41 @@ npm install
 cp .env.example .env
 ```
 
-Edit `.env` and replace the placeholder with a valid Gemini API key obtained from Google AI Studio:
-
-```dotenv
-GEMINI_API_KEY=your_real_key_here
-```
-
-Keep `.env` private; it is ignored by Git. Do not use a `VITE_` prefix or put this key in frontend code. The Express server loads `.env` from the directory containing `server.ts` with dotenv, even if the server process starts from a different working directory, and reads `process.env.GEMINI_API_KEY`.
-
-Run the app and open <http://localhost:3000>:
+Set `GEMINI_API_KEY` in `.env` to a valid Google AI Studio key. Keep `.env` private; it is ignored by Git. Do not use a `VITE_` prefix or put the key in frontend code.
 
 ```bash
 npm run dev
 ```
 
-`POST /api/analyze-url` uses the official `@google/genai` SDK and the supported `gemini-4-hydrogen` model. If the key is missing or Gemini fails, the URL Analyzer presents a clearly labelled offline result and offers **Retry AI Analysis**. `GET /api/health` reports whether a key is configured; it never returns the key.
+Open <http://localhost:3000>. The Express server loads `.env` from the directory containing `server.ts`, regardless of its current working directory. `GET /api/health` reports whether the key was loaded and the Gemini client initialized without returning the key.
+
+`POST /api/analyze-url` uses the official `@google/genai` SDK with `gemini-4-hydrogen`. If Gemini is unavailable, the URL Analyzer displays clearly labelled offline analysis and offers a retry.
 
 ## Environment variables in CI and deployments
 
-The backend needs `GEMINI_API_KEY` in the environment of the running Node.js server. A GitHub repository secret does not automatically become an environment variable on the deployed application.
-
-For GitHub Actions, add `GEMINI_API_KEY` under **Settings → Secrets and variables → Actions**. A workflow must explicitly pass the secret to the process that needs it, for example:
+The key must be set in the environment of the running backend. A GitHub repository secret does not automatically become a runtime environment variable. In GitHub Actions, add `GEMINI_API_KEY` under **Settings → Secrets and variables → Actions**, then explicitly pass it to the relevant job or deployment step:
 
 ```yaml
 env:
   GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 ```
 
-For deployment, add `GEMINI_API_KEY` as a server-side environment variable in the hosting platform's application/service settings, then redeploy or restart the service. Also ensure the platform runs this Express backend (`npm start` or `npm run dev`) and routes `/api/*` to it. The server listens on the platform-provided `PORT`, falling back to `3000` locally.
+For a deployed Node.js service, configure `GEMINI_API_KEY` in the service's server-side environment settings and restart or redeploy. The server listens on the platform-provided `PORT`, falling back to `3000`.
 
-The earlier deployment note mentioned Vercel, but this repository has no Vercel configuration or serverless API adapter. Setting a Vercel environment variable alone does not run this Express server. If deploying to Vercel, deploy/adapt the backend as a Vercel-supported function first, then add `GEMINI_API_KEY` under **Project Settings → Environment Variables** and redeploy. Alternatively, host the existing Express server on a Node.js service and configure the key in that service's environment.
+The earlier deployment note mentioned Vercel, but this repository has no Vercel configuration or serverless API adapter. Setting a Vercel environment variable alone does not run this Express server. A Vercel deployment needs a Vercel-supported backend/function setup before `/api/*` can reach this server; otherwise deploy the existing Express app to a Node.js host.
 
-## Production build
+## Production
 
 ```bash
 npm run build
 npm start
 ```
 
-The build produces frontend assets in `dist/`; `npm start` runs the Express backend that serves the API and production frontend.
+The frontend assets are generated in `dist/`; the Express server serves the API and production frontend.
 
-## Security notes
+## Safety and privacy
 
 - Never commit `.env` or paste a real API key into source, frontend variables, issues, or chat.
-- If a key has been shared or committed, revoke it in Google AI Studio and create a replacement.
-- URL inspection does not open or fetch the submitted target website. Public DNS/RDAP lookups, when available, are metadata checks only.
+- If a key has been shared or committed, revoke it and create a replacement.
+- URL inspection does not visit the submitted website. DNS/RDAP lookups, when available, are metadata checks only.
+- Do not share OTPs, passwords, payment details, or other sensitive information. This tool is not a replacement for bank or law-enforcement advice.
