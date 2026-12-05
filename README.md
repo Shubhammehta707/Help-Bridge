@@ -48,7 +48,7 @@ For a deployed Node.js service, configure `GEMINI_API_KEY` in the service's serv
 
 ## Deploying to Vercel
 
-The frontend is a Vite static build, and `api/[...path].ts` adapts the existing Express API routes to a Vercel Node.js Function. `vercel.json` sends client-side routes to `index.html`; API paths are handled by the function.
+The frontend is a Vite static build. `api/health.ts`, `api/analyze.ts`, `api/analyze-url.ts`, and `api/analyze-voice.ts` expose the existing Express routes as Vercel Node.js Functions. `vercel.json` sends client-side routes to `index.html` while excluding `/api/*`.
 
 In the Vercel project settings, use:
 

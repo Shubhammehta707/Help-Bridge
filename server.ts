@@ -1306,6 +1306,27 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
     }
   });
 
+  const allowedApiMethods: Record<string, readonly string[]> = {
+    "/api/health": ["GET", "HEAD"],
+    "/api/analyze": ["POST"],
+    "/api/analyze-url": ["POST"],
+    "/api/analyze-voice": ["POST"],
+  };
+
+  app.use((req: Request, res: Response, next: express.NextFunction) => {
+    const allowed = allowedApiMethods[req.path];
+    if (!allowed || allowed.includes(req.method)) {
+      return next();
+    }
+
+    res.setHeader("Allow", allowed.join(", "));
+    return res.status(405).json({
+      error: `Method ${req.method} is not allowed for ${req.path}.`,
+      code: "METHOD_NOT_ALLOWED",
+      retryable: false,
+    });
+  });
+
   // Never let unmatched /api/* requests fall through to Vite / index.html (which would return HTTP 200 HTML)
   app.use("/api", (req: Request, res: Response) => {
     console.warn(
